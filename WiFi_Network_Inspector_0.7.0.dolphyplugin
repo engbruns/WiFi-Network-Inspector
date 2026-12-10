@@ -1,0 +1,1144 @@
+# -*- coding: utf-8 -*-
+__id__ = "wifi_portal_inspector"
+__name__ = "Wi-Fi Network Inspector"
+__version__ = "0.7.0"
+__author__ = "Leonid Sergeevich Bruns"
+__description__ = "Сканирование, анализ каналов, RSSI и диагностика подключения Wi-Fi"
+__icon__ = "rounded:wifi"
+__permissions__ = ["internet", "wifi", "shizuku"]
+__dependencies__ = []
+__library__ = False
+__design_library__ = False
+
+import json
+import time
+import threading
+import traceback
+import shlex
+import copy
+import html
+import uuid
+from urllib.parse import urljoin, urlsplit
+
+PROBE = "http://connectivitycheck.gstatic.com/generate_204"
+HOST = "connectivitycheck.gstatic.com"
+
+
+def clean_ssid(value):
+    s = str(value or "").strip().strip('"')
+    return "" if s.lower() in ("", "<unknown ssid>", "0x", "none", "null") else s
+
+
+def as_int(value, default=None):
+    try:
+        return int(value)
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def channel(freq):
+    if freq == 2484:
+        return 14
+    if 2412 <= freq <= 2472 and (freq - 2407) % 5 == 0:
+        return (freq - 2407) // 5
+    if 4910 <= freq <= 4980 and freq % 5 == 0:
+        return (freq - 4000) // 5
+    if 5005 <= freq <= 5895 and freq % 5 == 0:
+        return (freq - 5000) // 5
+    if freq == 5935:
+        return 2
+    if 5955 <= freq <= 7115 and (freq - 5950) % 5 == 0:
+        return (freq - 5950) // 5
+    if 58320 <= freq <= 69120 and (freq - 56160) % 2160 == 0:
+        return (freq - 56160) // 2160
+    return None
+
+
+def band(freq):
+    if 2400 <= freq < 2500: return "2,4 ГГц"
+    if 4900 <= freq < 5925: return "5 ГГц"
+    if 5925 <= freq <= 7125: return "6 ГГц"
+    if 57000 <= freq <= 71000: return "60 ГГц"
+    return "Неизвестный диапазон"
+
+
+def security(caps):
+    c = caps.upper()
+    if not c: return "Неизвестно"
+    out = []
+    if "SAE" in c: out.append("WPA3-Personal (SAE)")
+    if "PSK" in c and "WAPI-PSK" not in c:
+        if "[WPA-" in c: out.append("WPA-Personal")
+        if "WPA2" in c or "RSN" in c: out.append("WPA2-Personal")
+        elif "[WPA-" not in c: out.append("PSK (версия не уточнена)")
+    if "EAP" in c or "802.1X" in c: out.append("Enterprise / 802.1X")
+    if "SUITE_B" in c: out.append("Suite-B")
+    if "OWE" in c: out.append("OWE (Enhanced Open)")
+    if "WEP" in c: out.append("WEP")
+    if "WAPI" in c: out.append("WAPI")
+    if "DPP" in c: out.append("DPP")
+    if out: return " + ".join(out)
+    if "ESS" in c and not any(x in c for x in ("WPA", "RSN", "PRIVACY", "OSEN")):
+        return "Открытая (без Wi-Fi-пароля)"
+    return "Не классифицировано"
+
+
+def parse_scan(raw):
+    if isinstance(raw, bytes): raw = raw.decode("utf-8", "replace")
+    if isinstance(raw, tuple): raw = list(raw)
+    if not isinstance(raw, (list, dict)): raw = json.loads(str(raw))
+    if isinstance(raw, dict):
+        for key in ("results", "networks", "scanResults", "data", "items"):
+            if isinstance(raw.get(key), list):
+                raw = raw[key]
+                break
+    if not isinstance(raw, list): raise ValueError("Ожидался список результатов, получен " + type(raw).__name__)
+    groups = {}
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict): continue
+        ssid = clean_ssid(item.get("SSID") or item.get("ssid"))
+        bssid = str(item.get("BSSID") or item.get("bssid") or "").lower()
+        if bssid in ("02:00:00:00:00:00", "00:00:00:00:00:00", "<none>"): bssid = ""
+        rssi = as_int(item.get("level", item.get("rssi", item.get("RSSI"))), -1000)
+        freq = as_int(item.get("frequency"), 0)
+        caps = str(item.get("capabilities") or "")
+        key = ("ssid", ssid) if ssid else ("hidden", bssid or str(i))
+        ap = {"ssid": ssid, "bssid": bssid, "rssi": rssi, "freq": freq,
+              "caps": caps, "security": security(caps), "channel": channel(freq), "band": band(freq)}
+        for name in ("channelWidth", "centerFreq0", "centerFreq1", "wifiStandard", "timestamp", "is80211mcResponder", "isPasspointNetwork", "ageSeconds", "securityTypes"):
+            if item.get(name) is not None: ap[name] = item[name]
+        entries = groups.setdefault(key, {})
+        apkey = bssid or "unknown-" + str(i)
+        if apkey not in entries or entries[apkey]["rssi"] < rssi: entries[apkey] = ap
+    result = []
+    for key, entries in groups.items():
+        aps = sorted(entries.values(), key=lambda a: (-a["rssi"], a["bssid"]))
+        rec = dict(aps[0]); rec.update(key=key, aps=aps, count=len(aps))
+        result.append(rec)
+    return sorted(result, key=lambda r: (-r["rssi"], r["ssid"]))
+
+
+def signal_text(rssi):
+    return "{} dBm".format(rssi) if rssi > -1000 else "RSSI недоступен"
+
+
+def public_details(ap):
+    widths = {0:"20 МГц",1:"40 МГц",2:"80 МГц",3:"160 МГц",4:"80+80 МГц",5:"320 МГц"}
+    standards = {0:"Неизвестен",1:"Legacy",4:"Wi-Fi 4 / 802.11n",5:"Wi-Fi 5 / 802.11ac",6:"Wi-Fi 6 / 802.11ax",7:"802.11ad",8:"Wi-Fi 7 / 802.11be"}
+    rows = [("BSSID", ap["bssid"] or "Не предоставлен"), ("Сигнал", signal_text(ap["rssi"])),
+            ("Частота", str(ap["freq"]) + " МГц" if ap["freq"] else "Неизвестна"),
+            ("Канал", str(ap["channel"] or "Неизвестен")), ("Диапазон", ap["band"]),
+            ("Защита (рекламируется)", ap["security"]), ("Capabilities", ap["caps"] or "Не предоставлены")]
+    if "channelWidth" in ap: rows.append(("Ширина", widths.get(as_int(ap["channelWidth"]), str(ap["channelWidth"]))))
+    for k in ("centerFreq0", "centerFreq1"):
+        if as_int(ap.get(k), 0) > 0: rows.append((k, str(ap[k]) + " МГц"))
+    if "wifiStandard" in ap: rows.append(("Стандарт", standards.get(as_int(ap["wifiStandard"]), str(ap["wifiStandard"]))))
+    if "ageSeconds" in ap:
+        try: rows.append(("Возраст результата на момент чтения", "{:.1f} с".format(float(ap["ageSeconds"]))))
+        except (ValueError, TypeError): pass
+    for k, label in (("is80211mcResponder", "802.11mc RTT"), ("isPasspointNetwork", "Passpoint"), ("securityTypes", "Типы защиты Android (ID)")):
+        if k in ap: rows.append((label, str(ap[k])))
+    return rows
+
+
+def classify_http(code, location, captive=False):
+    # Never follow redirects automatically or collect HTML/login credentials.
+    if code == 204:
+        return "HTTP 204: контрольный адрес доступен", ""
+    if 300 <= code < 400 and location:
+        url = urljoin(PROBE, str(location))
+        try:
+            p = urlsplit(url)
+            if p.scheme in ("http", "https") and p.hostname and not p.username and not p.password:
+                # Display/copy only origin or fixed probe, never query tokens.
+                origin = p.scheme + "://" + p.netloc
+                return "HTTP {}: перенаправление на {}".format(code, origin), origin
+        except ValueError:
+            pass
+        return "HTTP {}: перенаправление (адрес не показан)".format(code), ""
+    if code == 511:
+        return "HTTP 511: требуется сетевая авторизация", ""
+    if code == 200:
+        return "HTTP 200 вместо 204: возможен captive portal или прокси", ""
+    return "HTTP {}: неожиданный ответ, причина не установлена".format(code), ""
+
+
+def diagnosis(visible, target, connected, verified, ips, captive, validated, code):
+    if not connected:
+        if target and visible:
+            return "Сеть видна, но Android не предоставил подключённую Wi-Fi-сеть. Возможна ошибка ассоциации или IP-подключения; точная причина недоступна."
+        return "Подключённая Wi-Fi-сеть недоступна приложению. Откройте настройки Wi-Fi."
+    if target and not verified:
+        return "Выбранная сеть не подтверждена как подключённая. Проверка внешнего адреса не выполнена."
+    if not ips:
+        return "IP-адрес не обнаружен: возможна проблема получения адреса или ограничение доступа API."
+    if captive or code == 511 or (code is not None and 300 <= code < 400):
+        return "Обнаружены признаки веб-авторизации. Войдите штатным способом."
+    if validated and code == 204:
+        return "Android подтвердил интернет; контрольный HTTP-запрос успешен."
+    if code == 204:
+        return "Контрольный адрес доступен, но Android не подтвердил полный доступ в интернет."
+    if validated:
+        return "Android сообщает о доступе в интернет. Отдельная HTTP-проверка не подтверждена."
+    return "IP есть, но интернет не подтверждён. Возможны DNS, маршрутизация, портал или ограничения ОС."
+
+
+
+def channel_stats(networks):
+    """Count visible BSSIDs per primary channel; not measured airtime."""
+    groups = {}
+    for r in networks:
+        for a in r.get("aps", []):
+            c = a.get("channel")
+            if c is None: continue
+            k = (a["band"], c)
+            b = groups.setdefault(k, {})
+            identity = a.get("bssid") or (r.get("key"), len(b))
+            if identity not in b or a["rssi"] > b[identity]: b[identity] = a["rssi"]
+    out = []
+    for (b, c), values in sorted(groups.items()):
+        levels = [v for v in values.values() if -126 <= v <= 0]
+        out.append({"band": b, "channel": c, "count": len(values), "strong": sum(v >= -65 for v in levels), "peak": max(levels) if levels else None})
+    return out
+
+
+def rssi_svg(samples):
+    """Static inline SVG; x is elapsed time, missing values break the line."""
+    samples = list(samples)[-240:]
+    xmax = max(10., max((p[0] for p in samples), default=0.))
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 178" style="width:100%;height:auto">']
+    for v in (-30,-50,-70,-90,-110):
+        y = 12 + (-30-v)*1.65
+        parts.append('<path d="M38 {0:.1f} H310" stroke="#64748b" opacity=".45"/><text x="33" y="{1:.1f}" text-anchor="end" font-size="10" fill="#aab3c5">{2}</text>'.format(y,y+3,v))
+    prev = None
+    for t, v in samples:
+        if v is None or not -126 <= v <= 0: prev = None; continue
+        x = 38 + 272*max(0.,min(1.,t/xmax)); y=12+(-30-max(-110,min(-30,v)))*1.65
+        if prev is not None:
+            parts.append('<path d="M{:.1f} {:.1f} L{:.1f} {:.1f}" stroke="#64e3af" stroke-width="2" fill="none"/>'.format(prev[0],prev[1],x,y))
+        parts.append('<circle cx="{:.1f}" cy="{:.1f}" r="2" fill="#64e3af"/>'.format(x,y)); prev=(x,y)
+    parts.append('<text x="38" y="164" fill="#aab3c5" font-size="10">0 с</text><text x="310" y="164" text-anchor="end" fill="#aab3c5" font-size="10">{:.0f} с</text></svg>'.format(xmax))
+    # The upper and lower edges are display limits; exact values remain in statistics.
+    return '<html><meta name="viewport" content="width=device-width, initial-scale=1"><body style="margin:0;background:#242833">'+''.join(parts)+'</body></html>'
+
+
+def sparkline(samples):
+    glyph = "▁▂▃▄▅▆▇█"
+    return "".join("·" if v is None else glyph[max(0,min(7,int((v+110)*7/80)))] for _,v in samples[-45:])
+
+
+class WiFiPortalInspector(BasePlugin):
+    def on_plugin_load(self):
+        self._alive = True
+        self._busy = False
+        self._lock = threading.Lock()
+        self._target = ""
+        self._page = 1
+        self._selected_key = None
+        self._selected_record = None
+        self._initial_read = False
+        self._perm = {}
+        self._show_log = False
+        self._trace = []
+        self._attempt = None
+        self._history = []
+        self._attempt_events = []
+        self._history_index = None
+        self._monitor_stop = False
+        self._monitor_running = False
+        self._monitor_samples = []
+        self._monitor_note = "Мониторинг не запущен"
+        self._monitor_ap = ""
+        self._monitor_mode = "scan"
+        self._scan_note = "Сканирование ещё не запускалось"
+        self._networks = []
+        self._rows = []
+        self._logs = []
+        self._summary = "Выберите сеть или проверьте текущее Wi-Fi-подключение."
+        self._origin = ""
+        self.add_module(title=__name__, description=__description__,
+                        icon=__icon__, screen="main", section="PLUGINS")
+
+    def on_plugin_unload(self):
+        self._alive = False
+
+    def _refresh(self):
+        if self._alive:
+            try:
+                self.refresh()
+            except Exception:
+                pass
+
+    def _log(self, message):
+        with self._lock:
+            line = time.strftime("%H:%M:%S") + "  " + str(message)
+            self._logs = (self._logs + [line])[-150:]
+            if self._attempt is not None and not self._attempt.get("archived"):
+                self._attempt_events.append(line)
+                self._attempt_events = self._attempt_events[-500:]
+
+    def _ctx(self):
+        # Prefer the documented host bridge; Chaquopy Application is fallback.
+        api = getattr(self, "api", None)
+        if api is not None:
+            for name in ("getApplicationContext", "getContext", "getActivity"):
+                try:
+                    f = getattr(api, name)
+                    ctx = f() if callable(f) else f
+                    if ctx is not None and hasattr(ctx, "getSystemService"):
+                        return ctx
+                except Exception: pass
+        from com.chaquo.python import Python
+        return Python.getPlatform().getApplication()
+
+    def _err(self, where, e):
+        # Keep diagnostics local; avoid dumping scan payloads, URLs or credentials.
+        frames = traceback.extract_tb(e.__traceback__)
+        loc = "/".join(f.name + ":" + str(f.lineno) for f in frames[-3:])
+        msg = str(e).splitlines()[0][:180] if str(e) else ""
+        self._log(where + " · " + type(e).__name__ + " · " + loc + " · " + msg)
+
+    def _permissions(self):
+        result = {"fine": None, "nearby": None, "location": None, "wifi": None}
+        try:
+            ctx = self._ctx()
+            for key, perm in (("fine", "ACCESS_FINE_LOCATION"), ("nearby", "NEARBY_WIFI_DEVICES")):
+                try: result[key] = int(ctx.checkSelfPermission("android.permission." + perm)) == 0
+                except Exception: pass
+            try: result["location"] = bool(ctx.getSystemService("location").isLocationEnabled())
+            except Exception: pass
+            try: result["wifi"] = bool(ctx.getSystemService("wifi").isWifiEnabled())
+            except Exception: pass
+        except Exception as e: self._err("Проверка разрешений", e)
+        self._perm = result
+        return result
+
+    def _open_setting(self, which):
+        from android.content import Intent
+        from android.provider import Settings
+        from android.net import Uri
+        ctx = self._ctx()
+        if which == "app":
+            intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + str(ctx.getPackageName())))
+        elif which == "location": intent = Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
+        else: intent = Intent(Settings.ACTION_WIFI_SETTINGS)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(intent)
+
+    def _scan_action(self):
+        p = self._permissions()
+        if p["fine"] is False or p["location"] is False or p["wifi"] is False:
+            self._request_permissions()
+        else:
+            self._start(self._scan)
+
+    def _request_permissions(self):
+        p = self._permissions()
+        if p["wifi"] is False:
+            self._open_setting("wifi")
+            return
+        if p["fine"] is True:
+            if p["location"] is False: self._open_setting("location")
+            elif p["nearby"] is False: self._open_setting("app")
+            else: self._start(self._scan)
+            return
+        try:
+            activity = self.api.getActivity()
+            if activity is None: raise RuntimeError("Activity недоступна")
+            from java import jarray, jclass, dynamic_proxy
+            from java.lang import Runnable
+            perms = jarray(jclass("java.lang.String"))(["android.permission.ACCESS_FINE_LOCATION", "android.permission.ACCESS_COARSE_LOCATION"])
+            owner = self
+            class RequestRun(dynamic_proxy(Runnable)):
+                def run(self):
+                    try:
+                        activity.requestPermissions(perms, 7319)
+                        owner._log("Запрошено системное разрешение. После ответа обновите список.")
+                    except Exception as e:
+                        owner._err("Запрос разрешения", e)
+                        try: owner._open_setting("app")
+                        except Exception as ex: owner._err("Настройки приложения", ex)
+            activity.runOnUiThread(RequestRun())
+            self._scan_note = "После ответа Android нажмите «Обновить». Если диалог не появился — откройте разрешения Dolphy."
+        except Exception as e:
+            self._err("Запрос разрешения", e)
+            self._open_setting("app")
+
+    def _services(self):
+        ctx = self._ctx()
+        return ctx.getSystemService("connectivity"), ctx.getSystemService("wifi")
+
+    def _callback(self, fn, *args):
+        def run(*unused, **kw):
+            if not self._alive:
+                return
+            try:
+                fn(*args)
+            except Exception as e:
+                self._err("Ошибка действия", e)
+            finally:
+                self._refresh()
+        return run
+
+    def _start(self, job):
+        if self._busy:
+            return
+        self._busy = True
+        self._refresh()
+        def worker():
+            try:
+                job()
+            except Exception as e:
+                self._summary = "Ошибка API: " + type(e).__name__ + ". См. журнал."
+                if job == self._scan: self._scan_note = "Обновление не удалось: " + str(e)[:160] + "; показан предыдущий список"
+                # Local errors only; no URLs, credentials or response body logged.
+                self._err("Ошибка операции", e)
+            finally:
+                self._archive_attempt()
+                self._busy = False
+                self._refresh()
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _read_scan(self):
+        # Both backends are independent. Java lists are accessed by size/get,
+        # not Python iteration (which may not work in the host bridge).
+        native = None
+        api_result = None
+        failures = []
+        try:
+            _, wm = self._services()
+            if wm is None: raise RuntimeError("WifiManager недоступен")
+            from android.os import SystemClock
+            now = int(SystemClock.elapsedRealtime()) * 1000
+            collection = wm.getScanResults()
+            raw = []
+            try: seq = [collection.get(i) for i in range(int(collection.size()))]
+            except Exception: seq = list(collection.toArray())
+            for x in seq:
+                item = {"SSID": str(x.SSID or ""), "BSSID": str(x.BSSID or ""),
+                        "level": int(x.level), "frequency": int(x.frequency), "capabilities": str(x.capabilities or "")}
+                for name in ("channelWidth", "centerFreq0", "centerFreq1", "timestamp"):
+                    try: item[name] = int(getattr(x, name))
+                    except Exception: pass
+                if item.get("timestamp", 0) > 0 and now >= item["timestamp"]:
+                    item["ageSeconds"] = (now - item["timestamp"]) / 1000000.0
+                for name in ("getWifiStandard", "is80211mcResponder", "isPasspointNetwork", "getSecurityTypes"):
+                    try:
+                        val = getattr(x, name)()
+                        item[{"getWifiStandard":"wifiStandard", "getSecurityTypes":"securityTypes"}.get(name, name)] = list(map(int, val)) if name == "getSecurityTypes" else (int(val) if name == "getWifiStandard" else bool(val))
+                    except Exception: pass
+                raw.append(item)
+            native = parse_scan(raw)
+            if native: return native, "Android ScanResult"
+        except Exception as e:
+            failures.append("Android: " + type(e).__name__)
+            self._err("ScanResult", e)
+        try:
+            dev = self.api.getDevice()
+            method = getattr(dev, "wifiScanResultsJson")
+            raw = method() if callable(method) else method
+            if raw is None: raise ValueError("API вернул None")
+            api_result = parse_scan(raw)
+            if api_result: return api_result, "Dolphy API (поля могут быть неполными)"
+        except Exception as e:
+            failures.append("Dolphy: " + type(e).__name__)
+            self._err("wifiScanResultsJson", e)
+        if native is not None or api_result is not None:
+            return [], "Пустой список; " + (", ".join(failures) or "оба источника проверены")
+        raise RuntimeError("; ".join(failures) + ". См. журнал")
+
+    def _scan(self):
+        self._permissions()
+        started = False
+        try:
+            _, wm = self._services()
+            started = bool(wm.startScan())
+        except Exception as e:
+            self._err("Android startScan", e)
+            try: started = bool(self.api.getDevice().wifiStartScan(False))
+            except Exception as ex: self._err("Dolphy wifiStartScan", ex)
+        self._log("Запрос сканирования: " + ("принят" if started else "не принят; возможен кэш"))
+        if started: time.sleep(3)
+        result, source = self._read_scan()
+        self._networks = result
+        fresh = next((r for r in result if r["key"] == self._selected_key), None)
+        if fresh is not None: self._selected_record = fresh
+        self._scan_note = source + "; " + ("запрос принят, свежесть не гарантирована" if started else "кэш / сканирование ограничено")
+        self._log("Групп сетей: {}; видимых AP: {}".format(len(result), sum(r["count"] for r in result)))
+
+    def _select(self, key):
+        if self._busy: return
+        self._selected_key = key
+        self._selected_record = next((r for r in self._networks if r["key"] == key), None)
+        if self._selected_record is None: return
+        self._archive_attempt()
+        self._target = self._selected_record["ssid"]
+        self._trace = []
+        self._attempt = None
+        self._rows = []
+        self._origin = ""
+        self._summary = "Выбрано: " + (self._target or "скрытая сеть")
+        self._page = 2
+
+    def _back(self, page):
+        if not self._busy: self._page = page
+
+    def _is_open(self):
+        r = self._selected_record
+        return bool(self._target and r and r.get("aps") and all(
+            a.get("security") == "Открытая (без Wi-Fi-пароля)" for a in r["aps"]))
+
+    def _shell_result(self, raw):
+        if raw is None: raise RuntimeError("Shizuku не вернул ответ")
+        if isinstance(raw, bytes): raw = raw.decode("utf-8", "replace")
+        if isinstance(raw, str) and raw.lstrip().startswith("{"):
+            try: raw = json.loads(raw)
+            except ValueError: pass
+        if isinstance(raw, dict):
+            out = str(raw.get("out", raw.get("stdout", raw.get("output", ""))) or "")
+            err = str(raw.get("err", raw.get("stderr", "")) or "")
+            code = next((raw[k] for k in ("code", "exitCode", "exit_code", "returncode") if raw.get(k) is not None), None)
+            if raw.get("ok") is False or (code is not None and int(code) != 0):
+                raise RuntimeError((err or out or "Ошибка Shizuku")[:180])
+            return (out + "\n" + err).strip()
+        return str(raw).strip()
+
+    def _direct_open(self):
+        # Only one ordinary connection to the explicitly selected open SSID.
+        # Never change MAC, disable security or supply credentials.
+        if not self._is_open(): raise RuntimeError("Прямое подключение только к однозначно открытой сети")
+        target = self._target
+        if target.startswith("-") or any(ord(c)<32 or ord(c)==127 for c in target):
+            raise ValueError("SSID содержит неподдерживаемые символы")
+        uid = self._shell_result(self.shizuku("id -u"))
+        if uid not in ("2000", "0"): raise RuntimeError("Shizuku недоступен или не выдано разрешение")
+        result = self._shell_result(self.shizuku("cmd wifi connect-network " + shlex.quote(target) + " open"))
+        self._log("Ответ запроса подключения: " + (result[:180] or "пустой ответ"))
+        if any(x in result.lower() for x in ("exception", "permission denial", "not allowed", "failed", "unknown command", "failure", "error")):
+            raise RuntimeError("Android отклонил запрос; см. журнал")
+        # Command acceptance is not evidence of actual connection.
+
+    def _trace_rows(self, note="", finished=False):
+        a = self._attempt or {}
+        def seen(key, label):
+            if a.get(key): return "✓ " + str(a[key])
+            return ("! Не наблюдалось" if finished else "· Ожидание") + ": " + label
+        self._trace = [
+            ("Способ подключения", a.get("method", "—")),
+            ("Запрос подключения", seen("requested", "запрос")),
+            ("SSID на уровне WifiInfo", seen("ssid", "выбранный SSID")),
+            ("Supplicant COMPLETED", seen("associated", "состояние COMPLETED")),
+            ("Объект Android Network", seen("network", "сеть с нужным SSID")),
+            ("IP-адрес", seen("ip", "нелокальный адрес из LinkProperties")),
+            ("LinkProperties (последнее чтение)", a.get("link", "—")),
+            ("IPv4", seen("ipv4", "адрес")),
+            ("IPv6", seen("ipv6", "нелокальный адрес")),
+            ("Локальные адреса", seen("local", "link-local / служебные")),
+            ("DHCP-сервер", seen("dhcp", "адрес, если предоставлен ОС")),
+            ("Шлюз", seen("gateway", "маршрут")),
+            ("DNS", seen("dns", "адреса")),
+            ("Потеря сети", "! " + a["lost"] if a.get("lost") else "· Не наблюдалась"),
+            ("Итог наблюдения", note or "· Ожидание")]
+
+    def _record(self, key, value):
+        if self._attempt is not None and not self._attempt.get(key):
+            self._attempt[key] = str(value)
+            self._log(key + ": " + str(value))
+
+    def _connect(self, direct=False):
+        if self._busy or not self._target: return
+        self._page = 3
+        self._origin = ""
+        self._rows = []
+        self._new_attempt("Shizuku · прямой запрос" if direct else "Системные настройки Wi-Fi")
+        self._trace_rows()
+        self._summary = "Наблюдаем этапы подключения; история сохраняется после обрыва."
+        self._refresh()
+        try:
+            cm, wm = self._services()
+            net, caps, info, ssid = self._wifi_network(cm, wm)
+            if net is not None and ssid == self._target:
+                self._attempt["method"] = "Уже обнаружена выбранная сеть"
+                self._start(self._wait_connection)
+                return
+        except Exception as e: self._err("Начальная проверка", e)
+        if direct:
+            self._start(self._direct_then_wait)
+        else:
+            try:
+                self._settings()
+                self._record("requested", "Открыты настройки; выбор выполняет пользователь")
+            except Exception as e:
+                self._err("Открытие настроек", e)
+                self._summary = "Не удалось открыть настройки Wi-Fi."
+                self._trace_rows(self._summary, True)
+                self._archive_attempt()
+                return
+            self._start(self._wait_connection)
+
+    def _direct_then_wait(self):
+        try:
+            self._direct_open()
+            self._record("requested", "Команда отправлена; подключение пока не подтверждено")
+        except Exception as e:
+            self._err("Прямой запрос", e)
+            self._summary = "Прямой запрос не выполнен. Проверьте Shizuku или используйте настройки Wi-Fi."
+            self._trace_rows("! Запрос не выполнен", True)
+            return
+        self._wait_connection()
+
+    def _link_snapshot(self, cm, net):
+        # Read only; all fields independent, distinguish missing data from errors.
+        d = {"link": "нет LinkProperties", "ipv4": [], "ipv6": [], "local": [],
+             "gateway": [], "dns": [], "dhcp": "не предоставлен", "interface": "—", "errors": []}
+        try: lp = cm.getLinkProperties(net)
+        except Exception as e:
+            d["link"] = "ошибка API: " + type(e).__name__
+            return d
+        if lp is None: return d
+        d["link"] = "доступен"
+        def read(name, fn):
+            try: return fn()
+            except Exception as e:
+                d["errors"].append(name + ": " + type(e).__name__)
+                return None
+        def seq(collection):
+            try: return [collection.get(i) for i in range(int(collection.size()))]
+            except Exception: return list(collection.toArray())
+        addresses = read("addresses", lambda: seq(lp.getLinkAddresses()))
+        for item in addresses or []:
+            try:
+                a = item.getAddress(); host = str(a.getHostAddress())
+                k = "local" if a.isLinkLocalAddress() or a.isLoopbackAddress() or a.isAnyLocalAddress() else ("ipv6" if ":" in host else "ipv4")
+                d[k].append(str(item))
+            except Exception as e: d["errors"].append("address: " + type(e).__name__)
+        for r in read("routes", lambda: seq(lp.getRoutes())) or []:
+            try:
+                if r.isDefaultRoute() and r.hasGateway(): d["gateway"].append(str(r.getGateway().getHostAddress()))
+            except Exception as e: d["errors"].append("route: " + type(e).__name__)
+        for a in read("dns", lambda: seq(lp.getDnsServers())) or []:
+            try: d["dns"].append(str(a.getHostAddress()))
+            except Exception as e: d["errors"].append("dns address: " + type(e).__name__)
+        a = read("DHCP server", lambda: lp.getDhcpServerAddress())
+        if a is not None: d["dhcp"] = str(a.getHostAddress())
+        iface = read("interface", lambda: lp.getInterfaceName())
+        if iface: d["interface"] = str(iface)
+        for k in ("ipv4", "ipv6", "local", "gateway", "dns", "errors"): d[k] = sorted(set(d[k]))
+        return d
+
+    def _observe_only(self):
+        if self._busy or not self._target: return
+        self._page = 3
+        self._rows = []
+        self._origin = ""
+        self._new_attempt("Пассивное наблюдение (60 с)")
+        self._trace_rows()
+        self._summary = "Наблюдение запущено. При необходимости подключитесь к выбранной сети штатно."
+        self._start(self._wait_connection)
+
+    def _wait_connection(self):
+        end = time.monotonic() + 60
+        last_state = None
+        last_link = None
+        last_present = False
+        last_ap = None
+        first_seen = None
+        count = 0
+        self._log("Начало наблюдения (60 с)")
+        while self._alive and time.monotonic() < end:
+            try:
+                cm, wm = self._services()
+                try:
+                    wi = wm.getConnectionInfo()
+                    s = clean_ssid(wi.getSSID()); st = str(wi.getSupplicantState())
+                    if (s, st) != last_state:
+                        if s == self._target or (last_state and last_state[0] == self._target):
+                            self._log("WifiInfo: " + (s or "SSID недоступен") + " / " + st)
+                        last_state = (s, st)
+                    if s == self._target:
+                        self._record("ssid", "Наблюдался: " + s)
+                        if st == "COMPLETED": self._record("associated", "COMPLETED наблюдалось для выбранного SSID")
+                        try:
+                            ap = (str(wi.getBSSID()), int(wi.getFrequency()))
+                            if ap != last_ap:
+                                self._log("Фактическая AP (WifiInfo): {} / {} МГц / {} dBm".format(ap[0], ap[1], wi.getRssi()))
+                                self._attempt.setdefault("aps", []).append({"bssid":ap[0], "freq":ap[1], "rssi":int(wi.getRssi())})
+                                last_ap = ap
+                        except Exception as e:
+                            if not self._attempt.get("ap_error"):
+                                self._attempt["ap_error"] = True; self._err("WifiInfo AP", e)
+                except Exception as e:
+                    if not self._attempt.get("wifiinfo_error"):
+                        self._attempt["wifiinfo_error"] = True; self._err("WifiInfo", e)
+                net, caps, info, ssid = self._wifi_network(cm, wm)
+                present = net is not None and ssid == self._target
+                if present:
+                    if not last_present:
+                        count += 1; first_seen = time.monotonic(); last_link = None
+                        self._log("Эпизод Network №{}: появился".format(count))
+                        self._attempt.setdefault("episodes", []).append({"number":count, "bssid":last_ap[0] if last_ap else None, "start_s":round(time.monotonic()-self._attempt["monotonic"],2)})
+                    self._record("network", "Наблюдался Network для " + ssid)
+                    d = self._link_snapshot(cm, net)
+                    if d != last_link:
+                        self._log("LinkProperties №{}: {}".format(count, json.dumps(d, ensure_ascii=False)))
+                        last_link = d
+                    self._attempt["link"] = d["link"] + ("; ошибки: " + ", ".join(d["errors"]) if d["errors"] else "")
+                    if d["errors"] or d["link"] != "доступен": self._attempt["link_uncertain"] = True
+                    else: self._attempt["link_read_ok"] = True
+                    for key in ("ipv4", "ipv6", "local", "gateway", "dns"):
+                        if d[key]: self._record(key, ", ".join(d[key]))
+                    if d["dhcp"] != "не предоставлен": self._record("dhcp", d["dhcp"])
+                    ips = d["ipv4"] + d["ipv6"]
+                    if ips:
+                        self._record("ip", ", ".join(ips))
+                        self._trace_rows("✓ IP обнаружен; запускается диагностика")
+                        self._refresh()
+                        self._diagnose()
+                        self._trace_rows("Диагностика завершена; см. текущие данные", True)
+                        return
+                    self._summary = "Выбранная сеть наблюдается, нелокальный IP пока не подтверждён."
+                else:
+                    if last_present:
+                        self._log("Эпизод Network №{}: исчез через {:.1f} с наблюдения".format(count, time.monotonic()-first_seen))
+                        self._record("lost", "Объект Network / нужный SSID исчез после появления")
+                        self._attempt["episodes"][-1]["duration_s"] = round(time.monotonic()-first_seen,2)
+                    self._summary = "Выбранная сеть сейчас не подтверждена. История предыдущих этапов сохранена."
+                last_present = present
+                self._trace_rows("· Наблюдение продолжается")
+                self._refresh()
+            except Exception as e:
+                if not self._attempt.get("poll_error"):
+                    self._attempt["poll_error"] = True; self._err("Наблюдение подключения", e)
+            time.sleep(0.5)
+        if self._alive:
+            self._log("Окно наблюдения 60 с завершено; эпизодов Network: " + str(count))
+            self._diagnose()
+            a = self._attempt
+            if a.get("network") and not a.get("ip"):
+                note = "! Network появлялся, IP не наблюдался. Возможен сбой IP provisioning; DHCP не доказан."
+                if not a.get("link_read_ok") or a.get("link_uncertain"):
+                    note += " Чтение LinkProperties было неполным."
+            elif a.get("associated") and not a.get("ip"):
+                note = "! COMPLETED наблюдалось, IP не подтверждён."
+            else: note = "! Подключение не подтверждено в окне наблюдения; причина неизвестна."
+            self._trace_rows(note, True)
+
+    def _current(self):
+        if self._busy: return
+        self._archive_attempt()
+        self._target = ""
+        self._trace = []
+        self._attempt = None
+        self._selected_key = None
+        self._selected_record = None
+        self._page = 3
+        self._rows = []
+        self._origin = ""
+        self._start(self._diagnose)
+
+    def _wifi_network(self, cm, wm):
+        from android.net import NetworkCapabilities as NC
+        candidates = []
+        for net in cm.getAllNetworks():
+            caps = cm.getNetworkCapabilities(net)
+            if caps is None or not caps.hasTransport(NC.TRANSPORT_WIFI) or caps.hasTransport(NC.TRANSPORT_VPN):
+                continue
+            ssid = ""
+            info = None
+            try:
+                info = caps.getTransportInfo()
+                ssid = clean_ssid(info.getSSID()) if info is not None else ""
+            except Exception:
+                pass
+            candidates.append((net, caps, info, ssid))
+        if len(candidates) == 1:
+            net, caps, info, ssid = candidates[0]
+            if not ssid:
+                try:
+                    info = wm.getConnectionInfo()
+                    ssid = clean_ssid(info.getSSID())
+                except Exception:
+                    pass
+            return net, caps, info, ssid
+        if self._target:
+            matched = [x for x in candidates if x[3] == self._target]
+            if len(matched) == 1:
+                return matched[0]
+        if len(candidates) > 1:
+            raise RuntimeError("Несколько Wi-Fi-сетей: однозначный выбор невозможен")
+        return None, None, None, ""
+
+    def _diagnose(self):
+        from android.net import NetworkCapabilities as NC
+        from java.net import URL
+        self._origin = ""
+        rows = []
+        self._rows = rows
+        cm, wm = self._services()
+        try:
+            rows.append(("Wi-Fi включён", "Да" if wm.isWifiEnabled() else "Нет"))
+        except Exception:
+            rows.append(("Wi-Fi", "Состояние недоступно"))
+        try:
+            self._networks, source = self._read_scan()
+            self._scan_note = source + "; результаты на момент диагностики, возможен кэш"
+            fresh = next((r for r in self._networks if r["key"] == self._selected_key), None)
+            if fresh is not None: self._selected_record = fresh
+        except Exception:
+            pass
+        found = next((r for r in self._networks if r["ssid"] == self._target), None)
+        if self._target:
+            rows.append(("Выбранная сеть", self._target))
+            rows.append(("Обнаружение (кэш)", "{} dBm / {} МГц / AP: {}".format(found["rssi"], found["freq"], found["count"]) if found else "Не найдена в доступном списке"))
+        net, caps, info, ssid = self._wifi_network(cm, wm)
+        rows.append(("Подключение Android", ssid or ("Wi-Fi, SSID скрыт ОС" if net is not None else "Нет доступной Wi-Fi-сети")))
+        verified = not self._target or self._target == ssid
+        rows.append(("Подключение к выбранной сети", "Подтверждено Android" if net is not None and verified else "Не подтверждено; причина может быть недоступна"))
+        if net is None or not verified:
+            self._summary = diagnosis(bool(found), self._target, net is not None, verified, [], False, False, None)
+            self._log(self._summary)
+            return
+        captive = bool(caps.hasCapability(NC.NET_CAPABILITY_CAPTIVE_PORTAL))
+        validated = bool(caps.hasCapability(NC.NET_CAPABILITY_VALIDATED))
+        rows.append(("Captive portal (Android)", "Обнаружен" if captive else "Не отмечен системой"))
+        rows.append(("Интернет (Android)", "Подтверждён" if validated else "Не подтверждён"))
+        if info is not None:
+            try:
+                rows.append(("Сигнал подключения", "{} dBm / {} МГц".format(info.getRssi(), info.getFrequency())))
+            except Exception:
+                pass
+        lp = cm.getLinkProperties(net)
+        ips, gateways, dns = [], [], []
+        if lp is not None:
+            for x in lp.getLinkAddresses().toArray():
+                a = x.getAddress()
+                if not a.isLinkLocalAddress() and not a.isLoopbackAddress():
+                    ips.append(str(x))
+            for x in lp.getRoutes().toArray():
+                if x.isDefaultRoute() and x.hasGateway():
+                    gateways.append(str(x.getGateway().getHostAddress()))
+            for x in lp.getDnsServers().toArray():
+                dns.append(str(x.getHostAddress()))
+        rows.extend([("IP-адрес (наличие, не тест DHCP)", ", ".join(ips) or "Не обнаружен"),
+                     ("Шлюз (наличие маршрута, не ping)", ", ".join(gateways) or "Не обнаружен"),
+                     ("DNS-серверы (настройки)", ", ".join(dns) or "Не обнаружены")])
+        code = None
+        if ips:
+            self._log("Один HTTP GET через выбранный объект Network; без следования redirect")
+            conn = None
+            try:
+                conn = net.openConnection(URL(PROBE))
+                conn.setConnectTimeout(5000)
+                conn.setReadTimeout(5000)
+                conn.setInstanceFollowRedirects(False)
+                conn.setUseCaches(False)
+                conn.setRequestMethod("GET")
+                code = int(conn.getResponseCode())
+                message, self._origin = classify_http(code, conn.getHeaderField("Location"), captive)
+                rows.append(("HTTP / DNS по Wi-Fi", message))
+            except Exception as e:
+                rows.append(("HTTP / DNS по Wi-Fi", "Нет результата: " + type(e).__name__ + ". Возможны DNS, таймаут, запрет HTTP или недоступность сервера."))
+                self._log("HTTP: " + type(e).__name__)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.disconnect()
+                    except Exception:
+                        pass
+        # Recheck that the original Wi-Fi is still present before displaying results.
+        try:
+            current = cm.getNetworkCapabilities(net)
+            if current is None or not current.hasTransport(NC.TRANSPORT_WIFI):
+                self._summary = "Wi-Fi изменился во время проверки. Повторите диагностику."
+                self._origin = ""
+                return
+        except Exception:
+            self._log("Не удалось повторно проверить состояние Network")
+        self._summary = diagnosis(bool(found), self._target, True, verified, ips, captive, validated, code)
+        self._log(self._summary)
+
+    def _settings(self):
+        from android.content import Intent
+        from android.provider import Settings
+        intent = Intent(Settings.ACTION_WIFI_SETTINGS)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        self._ctx().startActivity(intent)
+
+    def _browser(self):
+        if self._target:
+            cm, wm = self._services()
+            net, caps, info, ssid = self._wifi_network(cm, wm)
+            if net is None or ssid != self._target:
+                self.toast("Сначала подключитесь к выбранной сети")
+                return
+        # Browser routing is controlled by Android; do not bind the host process.
+        # Only the fixed probe is opened, never a captured redirect URL/token.
+        from android.content import Intent
+        from android.net import Uri
+        intent = Intent(Intent.ACTION_VIEW, Uri.parse(PROBE))
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        self._ctx().startActivity(intent)
+
+    def _new_attempt(self, method):
+        self._archive_attempt()
+        self._attempt_events = []
+        self._attempt = {"id": uuid.uuid4().hex[:12], "method": method, "ssid_target": self._target,
+                         "started": time.strftime("%Y-%m-%d %H:%M:%S"), "monotonic": time.monotonic()}
+
+    def _archive_attempt(self):
+        a = self._attempt
+        if not a or a.get("archived"): return
+        a["archived"] = True
+        result = {"attempt": copy.deepcopy(a), "trace": list(self._trace), "rows": list(self._rows),
+                  "summary": self._summary, "events": list(self._attempt_events)}
+        self._history = (self._history + [result])[-30:]
+
+    def _show_history(self):
+        if self._page != 6: self._return_page = self._page
+        self._history_index = None
+        self._page = 6
+
+    def _pick_history(self, i):
+        self._history_index = i
+
+    def _clipboard(self, value):
+        try: self.api.getAndroid().clipboardSet(value)
+        except Exception:
+            from android.content import ClipData
+            self._ctx().getSystemService("clipboard").setPrimaryClip(ClipData.newPlainText("Wi-Fi report", value))
+        self.toast("Отчёт скопирован")
+
+    def _export_history(self, kind):
+        data = {"version": __version__, "attempts": self._history}
+        if kind == "json": out = json.dumps(data, ensure_ascii=False, indent=2)
+        else:
+            out = "<!doctype html><meta charset=utf-8><title>Wi-Fi Network Inspector</title><h1>Wi-Fi Network Inspector</h1><pre>"+html.escape(json.dumps(data,ensure_ascii=False,indent=2))+"</pre>"
+        self._clipboard(out)
+
+    def _show_channels(self):
+        self._return_page = self._page
+        self._page = 5
+
+    def _show_monitor(self):
+        self._monitor_samples = []
+        self._monitor_ap = ""
+        self._monitor_note = "Выберите источник: подключённая точка или свежие сканы"
+        self._page = 4
+
+    def _stop_monitor(self):
+        self._monitor_stop = True
+
+    def _begin_monitor(self, mode):
+        if self._busy or not self._selected_record: return
+        self._monitor_mode = mode
+        self._monitor_samples = []
+        self._monitor_stop = False
+        self._monitor_ap = self._selected_record.get("bssid", "") if mode == "scan" else ""
+        if mode == "scan" and not self._monitor_ap:
+            self._monitor_note = "BSSID неизвестен: нельзя надёжно отслеживать одну AP"; return
+        self._start(self._monitor)
+
+    def _monitor(self):
+        self._monitor_running = True
+        start = time.monotonic()
+        last_stamp = None
+        next_scan = 0.
+        try:
+            while self._alive and not self._monitor_stop and time.monotonic()-start < 120:
+                elapsed = time.monotonic()-start
+                try:
+                    cm, wm = self._services()
+                    if self._monitor_mode == "connected":
+                        wi = wm.getConnectionInfo(); v = None
+                        if clean_ssid(wi.getSSID()) == self._target and str(wi.getSupplicantState()) == "COMPLETED":
+                            b = str(wi.getBSSID()); value = int(wi.getRssi())
+                            if b != self._monitor_ap and self._monitor_ap:
+                                self._monitor_samples.append((elapsed, None))
+                            self._monitor_ap = b
+                            if -126 <= value <= 0: v = value
+                        self._monitor_samples.append((elapsed, v))
+                        self._monitor_note = "WifiInfo · 1 с · показания драйвера могут повторяться" if v is not None else "Выбранное подключение не подтверждено; пропуск"
+                    else:
+                        if elapsed >= next_scan:
+                            next_scan = elapsed + 35
+                            accepted = bool(wm.startScan())
+                            self._monitor_note = "Скан запрошен; ожидаем свежий результат" if accepted else "Android ограничил скан; ждём свежий результат ОС"
+                        records, source = self._read_scan()
+                        ap = next((a for r in records for a in r["aps"] if a["bssid"] == self._monitor_ap), None)
+                        stamp = ap.get("timestamp") if ap else None
+                        if stamp and (last_stamp is None or stamp > last_stamp) and ap.get("ageSeconds",999) <= min(8,elapsed):
+                            v = ap["rssi"] if -126 <= ap["rssi"] <= 0 else None
+                            self._monitor_samples.append((max(0.,elapsed-float(ap["ageSeconds"])),v)); last_stamp=stamp
+                            self._monitor_note = "Свежий ScanResult · новые сканы ограничены Android"
+                        elif not ap:
+                            self._monitor_note = "AP не обнаружена в текущем снимке"
+                        elif not stamp:
+                            self._monitor_note = "Время измерения недоступно; кэш не выдаётся за свежий RSSI"
+                    self._monitor_samples = self._monitor_samples[-240:]
+                except Exception as e:
+                    self._monitor_note = "Ошибка чтения RSSI: " + type(e).__name__
+                self._refresh(); time.sleep(1)
+        finally:
+            self._monitor_running = False
+            self._monitor_note = "Мониторинг завершён. " + self._monitor_note
+
+    def _copy(self):
+        # Copy is explicit and local; IP addresses are included for troubleshooting.
+        text = __name__ + " " + __version__ + "\n" + self._summary + "\n"
+        text += "История последней попытки:\n" + "\n".join(k + ": " + v for k, v in self._trace) + "\nТекущее состояние:\n"
+        text += "\n".join(k + ": " + v for k, v in self._rows)
+        text += "\n" + self._scan_note + "\nРазрешения: " + str(self._perm)
+        text += "\n\n" + "\n".join(self._logs)
+        try: self.api.getAndroid().clipboardSet(text)
+        except Exception:
+            from android.content import ClipData
+            self._ctx().getSystemService("clipboard").setPrimaryClip(ClipData.newPlainText("Wi-Fi report", text))
+        self.toast("Отчёт скопирован")
+
+    def _toggle_log(self):
+        self._show_log = not self._show_log
+
+    def screen_main(self, ui, api, state):
+        self.api = api
+        def button(label, fn, *args, **kw):
+            return ui.button(label, self._callback(fn, *args), enabled=(not self._busy or kw.get("while_busy", False)) and kw.get("enabled", True), style=kw.get("style", "tonal"), fill_max_width=kw.get("wide", False))
+        def text(value, style="bodyMedium", color=None):
+            return ui.text(str(value), style, color=color) if color else ui.text(str(value), style)
+        def row(items): return ui.row(items, spacing=8, fill_max_width=True)
+        def card(items): return ui.card(items, padding=16)
+        def kv(rows):
+            out = []
+            for k, v in rows:
+                out.extend([text(k, "labelSmall", "secondary"), text(v, "bodyMedium"), ui.divider()])
+            return out[:-1] if out else out
+        def diagnostic_rows(rows):
+            out = []
+            for k, v in rows:
+                value = str(v)
+                if value.startswith(("✓ ", "Выполнено", "Подключение к", "Сеть выбрана", "Wi-Fi-сеть обнаружена", "HTTP 204")) or (k == "Wi-Fi включён" and value == "Да"):
+                    color, marker = "success", "✓"
+                elif value.startswith(("Ожидание", "Выберите", "Android ещё", "IP пока")):
+                    color, marker = "secondary", "·"
+                elif value.startswith(("! ", "Не подтверждено", "Не подтверждён", "Не обнаружен", "Нет доступной", "Нет результата", "Подключена другая сеть")):
+                    color, marker = "warning", "!"
+                elif value.startswith(("HTTP 511", "HTTP 302", "HTTP 301", "HTTP 200 вместо", "Обнаружен")) or (k.startswith("Captive portal") and value == "Обнаружен"):
+                    color, marker = "warning", "!"
+                else:
+                    color, marker = "secondary", "·"
+                out += [row([text(marker, "titleMedium", color), text(k, "titleSmall")]), text(value, "bodySmall", color), ui.divider()]
+            return out[:-1] if out else out
+        def signal(r):
+            value = r["rssi"]
+            color = "success" if value >= -65 else ("warning" if value >= -80 else "error")
+            out = [text(signal_text(value), "headlineMedium", color)]
+            try: out.append(ui.wavy_progress(progress=max(0., min(1., (value+100)/65.))))
+            except Exception: pass
+            return out
+        if not self._initial_read:
+            self._initial_read = True
+            self._permissions()
+            try:
+                self._networks, source = self._read_scan()
+                self._scan_note = source + "; первоначальный кэш"
+            except Exception as e:
+                self._scan_note = "Кэш недоступен. См. журнал."
+                self._err("Первичное чтение", e)
+        children = []
+        if self._page == 1:
+            children.append(card([text("Доступные сети", "headlineMedium"),
+                row([text(str(len(self._networks)) + " сетей", "titleMedium"), text(str(sum(r["count"] for r in self._networks)) + " AP", "titleMedium", "secondary")]),
+                button("Обновить / сканировать", self._scan_action, style="filled", wide=True), button("Анализ каналов", self._show_channels, wide=True), button("История попыток", self._show_history, wide=True), text(self._scan_note, "bodySmall", "secondary")]))
+            p = self._perm
+            if not self._networks or any(p.get(x) is False for x in ("fine", "location", "wifi")):
+                flags = []
+                for k,label in (("fine","Точное местоположение"),("nearby","Устройства поблизости"),("location","Геолокация Android"),("wifi","Wi-Fi")):
+                    v = p.get(k); flags.append(text(("✓ " if v is True else "! " if v is False else "? ")+label, "bodyMedium", "success" if v is True else "warning" if v is False else "secondary"))
+                children.append(card([text("Доступ к сканированию", "titleMedium")] + flags + [
+                    button("Запросить разрешение", self._request_permissions, style="filled", wide=True),
+                    button("Разрешения Dolphy", self._open_setting, "app", wide=True),
+                    row([button("Геолокация", self._open_setting, "location"), button("Wi-Fi", self._open_setting, "wifi")]),
+                    text("После выдачи доступа вернитесь и обновите список. Координаты не читаются.", "bodySmall", "secondary")]))
+            for r in self._networks:
+                title = r["ssid"] or "Скрытый SSID"
+                bands = ", ".join(sorted(set(a["band"] for a in r["aps"])))
+                protections = " / ".join(sorted(set(a["security"] for a in r["aps"])))
+                children.append(card([text(title, "titleLarge"), text(bands + "  ·  " + str(r["count"]) + " AP", "labelMedium", "secondary")] + signal(r) + [text(protections, "bodySmall"), button("Сведения  →", self._select, r["key"], wide=True)]))
+        elif self._page == 2:
+            r = next((x for x in self._networks if x["key"] == self._selected_key), None)
+            stale = r is None
+            r = r or self._selected_record
+            children.append(button("← Все сети", self._back, 1, style="text"))
+            if r is not None:
+                channels = sorted(set((a["band"], a["channel"]) for a in r["aps"] if a["channel"] is not None))
+                children.append(card([text(r["ssid"] or "Скрытый SSID", "headlineMedium")] + signal(r) + [text(str(r["count"]) + " точек доступа", "titleMedium"), text("Каналы: " + (", ".join("{} / {}".format(b,c) for b,c in channels) or "Неизвестны")), text("Предыдущий снимок" if stale else self._scan_note, "bodySmall", "secondary"), button("Подключиться", self._connect, enabled=bool(r["ssid"]), style="filled", wide=True), button("Наблюдение без Shizuku (60 с)", self._observe_only, enabled=bool(r["ssid"]), wide=True), button("Прямое подключение (Shizuku)", self._connect, True, enabled=self._is_open(), wide=True), text("Прямой запрос требует разрешения Shizuku; может добавить или обновить сохранённую открытую сеть.", "bodySmall", "secondary"), button("Обновить сведения", self._scan_action, wide=True), button("График RSSI", self._show_monitor, wide=True), button("Анализ каналов", self._show_channels, wide=True)]))
+                for i, ap in enumerate(r["aps"], 1):
+                    children.append(card([text("ТОЧКА ДОСТУПА  {:02d}".format(i), "labelSmall", "secondary"), text(ap["bssid"] or "BSSID неизвестен", "titleMedium")] + signal(ap) + kv(public_details(ap)[2:])))
+            else: children.append(text("Сеть больше не доступна. Вернитесь к списку."))
+        elif self._page == 3:
+            children.append(button("← Сведения о сети" if self._selected_key else "← Все сети", self._back, 2 if self._selected_key else 1, style="text"))
+            header = [text(self._target or "Текущий Wi-Fi", "headlineMedium")]
+            if self._selected_record: header += signal(self._selected_record)
+            children.append(card(header + [text(self._summary)]))
+            if self._trace:
+                children.append(card([text("История подключения", "titleLarge")] + diagnostic_rows(list(self._trace))))
+            if self._rows:
+                children.append(card([text("Текущее состояние", "titleLarge")] + diagnostic_rows(list(self._rows))))
+            children.append(card([
+                button("Авторизация", self._browser, style="filled", wide=True),
+                button("Диагностика", self._start, self._diagnose, wide=True),
+                button("История попыток", self._show_history, wide=True),
+                button("Подключение через настройки", self._connect, wide=True),
+                button("Наблюдение без Shizuku (60 с)", self._observe_only, wide=True),
+                button("Прямое подключение (Shizuku)", self._connect, True, enabled=self._is_open(), wide=True),
+                text("Авторизация через штатный браузер; подключением к Wi‑Fi управляет Android.", "bodySmall", "secondary")
+            ]))
+        elif self._page == 4:
+            children.append(button("← Сведения о сети", self._back, 2, wide=True))
+            samples = list(self._monitor_samples)
+            levels = [v for _,v in samples if v is not None]
+            children.append(card([text("Мониторинг RSSI", "headlineMedium"), text(self._target, "titleLarge"),
+                text(self._monitor_ap or "BSSID пока неизвестен", "bodySmall", "secondary"),
+                text(self._monitor_note, "bodySmall"), text("Измерений: " + str(len(levels))),
+                text("Последнее / min / max: " + ("{} / {} / {} dBm".format(levels[-1],min(levels),max(levels)) if levels else "—"))]))
+            try: children.append(card([ui.webview(html=rssi_svg(samples), height=210, fill_max_size=False)]))
+            except Exception: pass
+            children.append(card([text(sparkline(samples) or "Нет данных", "titleMedium"),text("Мини-график · последние 45 наблюдений", "bodySmall", "secondary")]))
+            children.append(card([button("RSSI подключённой сети · 120 с", self._begin_monitor, "connected", wide=True),
+                button("RSSI выбранной AP по сканам · 120 с", self._begin_monitor, "scan", wide=True),
+                button("Остановить", self._stop_monitor, enabled=self._monitor_running, while_busy=True, wide=True),
+                text("Сканы: фиксируется сильнейшая AP из выбранного снимка; только новые измерения. Интервал запросов 35 с. WifiInfo: опрос 1 с, не гарантия нового радиозамера. График ограничен −110…−30 dBm.", "bodySmall", "secondary")]))
+        elif self._page == 5:
+            children.append(button("← Назад", self._back, getattr(self,"_return_page",1), wide=True))
+            stats = channel_stats(self._networks)
+            children.append(card([text("Анализ каналов", "headlineMedium"), text(self._scan_note, "bodySmall", "secondary"),
+                text("Количество видимых AP по основному каналу и сильные сигналы (≥ −65 dBm). Это не измерение эфирной занятости, трафика или перекрытия широких каналов.", "bodySmall"),
+                button("Обновить / сканировать", self._scan_action, wide=True)]))
+            for b in sorted(set(a["band"] for a in stats)):
+                entries = [a for a in stats if a["band"] == b]; peak = max(a["count"] for a in entries)
+                items = [text(b,"titleLarge")]
+                for a in entries:
+                    items += [text("Канал {} · {} AP · сильных: {}".format(a["channel"],a["count"],a["strong"]),"titleSmall"),
+                              text("█" * max(1,round(a["count"]*18/peak)) + "  " + (str(a["peak"])+" dBm" if a["peak"] is not None else "RSSI —"),"bodyMedium"),ui.divider()]
+                children.append(card(items[:-1]))
+            if not stats: children.append(text("Нет данных о каналах"))
+        elif self._page == 6:
+            children.append(button("← Назад", self._back, getattr(self,"_return_page",1), wide=True))
+            children.append(card([text("История попыток", "headlineMedium"),text("До 30 попыток за текущий сеанс Dolphy. Данные не отправляются наружу.","bodySmall"),
+                button("Копировать JSON", self._export_history, "json", wide=True), button("Копировать HTML", self._export_history, "html", wide=True)]))
+            if self._history_index is not None and self._history_index < len(self._history):
+                h=self._history[self._history_index]
+                children.append(card([button("← К списку попыток",self._show_history,wide=True),text(h["summary"],"titleMedium")]+diagnostic_rows(h["trace"])))
+                episodes=h["attempt"].get("episodes", [])
+                if episodes:
+                    children.append(card([text("Эпизоды Network", "titleMedium")]+[text("№{} · {} · начало +{} с · длительность {}".format(e["number"],e.get("bssid") or "BSSID неизвестен",e["start_s"],str(e["duration_s"])+" с" if "duration_s" in e else "обрыв не наблюдался"),"bodySmall") for e in episodes]))
+                children.append(card([text("События","titleMedium")]+[text(x,"bodySmall") for x in h["events"]]))
+            else:
+                for i in reversed(range(len(self._history))):
+                    h=self._history[i]; a=h["attempt"]
+                    children.append(card([text(a["ssid_target"] or "Wi-Fi","titleLarge"),text(a["started"]+" · "+a["id"],"bodySmall"),text(a["method"]),text(h["summary"],"bodySmall"),button("Открыть",self._pick_history,i,wide=True)]))
+        children.append(card([
+            button("Скрыть журнал" if self._show_log else "Журнал событий", self._toggle_log, style="text", wide=True, while_busy=True),
+            button("Копировать", self._copy, style="text", wide=True, while_busy=True)
+        ] + ([text(x, "bodySmall") for x in list(self._logs)[-25:]] if self._show_log else [])))
+        if self._busy: children.insert(0, text("Выполняется операция…", "bodyMedium"))
+        return ui.scaffold(title=__name__ + " · " + __version__, content=ui.lazy_column(children, padding=16, spacing=10, fill_max_size=True))
